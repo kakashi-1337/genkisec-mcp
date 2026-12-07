@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 
+const HTTPS = "https://";
 const UA = { "User-Agent": "genkisec-mcp-worker/1.0" };
 const BROWSER_HEADERS = {
   "User-Agent":
@@ -25,13 +26,16 @@ function createServer() {
       const id = cve.trim().toUpperCase();
       const year = id.split("-")[1];
 
+      const nvdUrl = `${HTTPS}services.nvd.nist.gov/rest/json/cves/2.0?cveId=${encodeURIComponent(id)}`;
+      const epssUrl = `${HTTPS}api.first.org/data/v1/epss?cve=${encodeURIComponent(id)}`;
+      const trickestUrl = `${HTTPS}githubusercontent.com{year}/${id}.md`;
+      const kevUrl = `${HTTPS}www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`;
+
       const [nvdRes, epssRes, trickestRes, kevRes] = await Promise.all([
-        fetch(`https://nist.gov{encodeURIComponent(id)}`, { headers: UA }),
-        fetch(`https://first.org{encodeURIComponent(id)}`, { headers: UA }),
-        year
-          ? fetch(`https://githubusercontent.com{year}/${id}.md`, { headers: UA })
-          : Promise.resolve(null),
-        fetch("https://cisa.gov", { headers: UA }),
+        fetch(nvdUrl, { headers: UA }),
+        fetch(epssUrl, { headers: UA }),
+        year ? fetch(trickestUrl, { headers: UA }) : Promise.resolve(null),
+        fetch(kevUrl, { headers: UA }),
       ]);
 
       let output = `# ${id}\n\n`;
@@ -78,7 +82,7 @@ function createServer() {
     }
   );
 
-  // 2. Snyk Public Vulnerability DB (2-Step: Search HTML -> Extract /vuln/SNYK-* -> Fetch Fix & Details)
+  // 2. Snyk Public Vulnerability DB (2-Step HTML Search -> SNYK-* Details)
   server.tool(
     "search_snyk_vuln",
     "Search Snyk Vulnerability DB via web search URL, extract SNYK-* advisory links, and fetch exact fix versions & details.",
@@ -87,7 +91,7 @@ function createServer() {
       fetchDetailsCount: z.number().min(1).max(5).default(2).describe("Number of top SNYK advisories to open"),
     },
     async ({ query, fetchDetailsCount }) => {
-      const searchUrl = `https://snyk.io{encodeURIComponent(query.trim())}`;
+      const searchUrl = `${HTTPS}security.snyk.io/vuln?search=${encodeURIComponent(query.trim())}`;
       const searchRes = await fetch(searchUrl, { headers: BROWSER_HEADERS });
 
       if (!searchRes.ok) {
@@ -107,7 +111,7 @@ function createServer() {
         };
       }
 
-      const fullLinks = uniquePaths.map((p) => `https://snyk.io${p}`);
+      const fullLinks = uniquePaths.map((p) => `${HTTPS}security.snyk.io${p}`);
 
       const detailedResults = await Promise.all(
         fullLinks.slice(0, fetchDetailsCount).map(async (vulnUrl) => {
@@ -168,12 +172,13 @@ function createServer() {
       version: z.string().optional().describe("Optional specific version"),
     },
     async ({ packageName, ecosystem, version }) => {
+      const osvUrl = `${HTTPS}api.osv.dev/v1/query`;
       const body: any = {
         package: { name: packageName, ...(ecosystem ? { ecosystem } : {}) },
         ...(version ? { version } : {}),
       };
 
-      const res = await fetch("https://osv.dev", {
+      const res = await fetch(osvUrl, {
         method: "POST",
         headers: { ...UA, "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -211,7 +216,8 @@ function createServer() {
       const params = new URLSearchParams({ q: query, per_page: String(limit) });
       if (severity) params.set("severity", severity);
 
-      const res = await fetch(`https://github.com{params.toString()}`, {
+      const ghsaUrl = `${HTTPS}github.com{params.toString()}`;
+      const res = await fetch(ghsaUrl, {
         headers: { ...UA, Accept: "application/vnd.github+json" },
       });
 
@@ -243,10 +249,10 @@ function createServer() {
       fetchYaml: z.boolean().default(false).describe("Set true to fetch the raw YAML content of the top match"),
     },
     async ({ query, fetchYaml }) => {
-      const res = await fetch(
-        `https://github.com{encodeURIComponent(query)}+repo:projectdiscovery/nuclei-templates&per_page=10`,
-        { headers: { ...UA, Accept: "application/vnd.github+json" } }
-      );
+      const searchCodeUrl = `${HTTPS}github.com{encodeURIComponent(query)}+repo:projectdiscovery/nuclei-templates&per_page=10`;
+      const res = await fetch(searchCodeUrl, {
+        headers: { ...UA, Accept: "application/vnd.github+json" },
+      });
 
       if (!res.ok) {
         return {
@@ -259,7 +265,7 @@ function createServer() {
       const items = (data.items || []).map((i: any) => ({
         name: i.name,
         path: i.path,
-        raw_url: `https://githubusercontent.com{i.path}`,
+        raw_url: `${HTTPS}githubusercontent.com{i.path}`,
       }));
 
       if (fetchYaml && items.length > 0) {
@@ -283,7 +289,7 @@ function createServer() {
     },
     async ({ filePath }) => {
       const cleanPath = filePath.startsWith("exploits/") ? filePath : `exploits/${filePath.replace(/^\/+/, "")}`;
-      const rawUrl = `https://gitlab.com{cleanPath}`;
+      const rawUrl = `${HTTPS}gitlab.com{cleanPath}`;
       const res = await fetch(rawUrl, { headers: UA });
 
       if (!res.ok) {
