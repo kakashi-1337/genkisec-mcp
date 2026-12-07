@@ -279,7 +279,7 @@ function createServer() {
       return { content: [{ type: "text", text: JSON.stringify(items, null, 2) }] };
     }
   );
-  // 7. Search Public Exploits (Sploitus Aggregator: Exploit-DB, Metasploit, PacketStorm + GitHub PoC Repos)
+  // 7. Search Public Exploits (Sploitus Aggregator + GitHub PoC Repositories)
   server.tool(
     "search_exploits",
     "Search public exploits and PoCs across Exploit-DB, Metasploit, PacketStorm, and GitHub repositories.",
@@ -290,15 +290,16 @@ function createServer() {
     async ({ query, limit }) => {
       const q = query.trim();
 
-      // Source 1: Sploitus Exploit Aggregator (Exploit-DB, Metasploit, PacketStorm)
-      const sploitusUrl = `${HTTPS}sploitus.com`;
-      const sploitusPromise = fetch(sploitusUrl, {
+      // Source 1: Sploitus Exploit Aggregator (safe URL construction)
+      const sploitusOrigin = `${HTTPS}sploitus.com`;
+      const sploitusApi = `${sploitusOrigin}/api/exploits`;
+      const sploitusPromise = fetch(sploitusApi, {
         method: "POST",
         headers: {
           ...BROWSER_HEADERS,
           "Content-Type": "application/json",
-          Origin: `${HTTPS}sploitus.com`,
-          Referer: `${HTTPS}sploitus.com`,
+          Origin: sploitusOrigin,
+          Referer: `${sploitusOrigin}/`,
         },
         body: JSON.stringify({
           type: "exploits",
@@ -323,10 +324,14 @@ function createServer() {
         })
         .catch((err) => ({ error: String(err), exploits: [] }));
 
-      // Source 2: GitHub Public PoC & Exploit Repositories
+      // Source 2: GitHub Public PoC & Exploit Repositories (safe URL construction)
       const ghQuery = `${q} (exploit OR poc OR vulnerability)`;
-      const ghUrl = `${HTTPS}github.com{encodeURIComponent(ghQuery)}&sort=updated&per_page=${limit}`;
-      const ghPromise = fetch(ghUrl, {
+      const ghApi = new URL("/search/repositories", `${HTTPS}github.com`);
+      ghApi.searchParams.set("q", ghQuery);
+      ghApi.searchParams.set("sort", "updated");
+      ghApi.searchParams.set("per_page", String(limit));
+
+      const ghPromise = fetch(ghApi.toString(), {
         headers: { ...UA, Accept: "application/vnd.github+json" },
       })
         .then(async (r) => {
