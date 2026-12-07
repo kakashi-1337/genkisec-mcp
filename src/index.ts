@@ -10,23 +10,32 @@ function createServer() {
     version: "1.0.0",
   });
 
-  // 1. Lookup CVE details + public PoCs / Exploit-DB links via HTTP
+  // 1. Lookup CVE details + Trickest PoCs + CISA KEV status
   server.tool(
     "lookup_cve",
-    "Get CVE details, CVSS score, and public PoCs (Exploit-DB, GitHub, HackerOne) via direct HTTP.",
+    "Get CVE details from NVD, public PoCs (Exploit-DB/GitHub via Trickest), and check if actively exploited in CISA KEV.",
     { cve: z.string().describe("CVE ID, e.g. CVE-2024-3094") },
     async ({ cve }) => {
       const id = cve.trim().toUpperCase();
       const year = id.split("-")[1];
 
-      const [nvdRes, trickestRes] = await Promise.all([
+      const [nvdRes, trickestRes, kevRes] = await Promise.all([
         fetch(`https://nist.gov{encodeURIComponent(id)}`, { headers: UA }),
         year
           ? fetch(`https://githubusercontent.com{year}/${id}.md`, { headers: UA })
           : Promise.resolve(null),
+        fetch("https://cisa.gov", { headers: UA }),
       ]);
 
       let output = `# ${id}\n\n`;
+
+      if (kevRes.ok) {
+        const kevData: any = await kevRes.json();
+        const hit = kevData?.vulnerabilities?.find((v: any) => v.cveID === id);
+        if (hit) {
+          output += `🚨 **CISA KEV ALERT (Actively Exploited):** ${hit.vulnerabilityName} | Due: ${hit.dueDate} | Ransomware: ${hit.knownRansomwareCampaignUse}\n\n`;
+        }
+      }
 
       if (nvdRes.ok) {
         const nvdData: any = await nvdRes.json();
@@ -43,41 +52,80 @@ function createServer() {
 
       if (trickestRes && trickestRes.ok) {
         const md = await trickestRes.text();
-        output += `## Public PoCs & References (Trickest / Exploit-DB)\n${md}\n`;
+        output += `## Public PoCs & Exploit-DB References\n${md}\n`;
       } else {
-        output += `No indexed PoC markdown found in Trickest for ${id}.\n`;
+        output += `No Trickest PoC markdown found for ${id}.\n`;
       }
 
       return { content: [{ type: "text", text: output }] };
     }
   );
 
-  // 2. Search CVEs & Advisories by product/keyword via HTTP
+  // 2. Query OSV.dev (Package & Version Vulnerability Lookup)
   server.tool(
-    "search_vulns",
-    "Search CVEs and security advisories by software, plugin, or keyword.",
+    "query_osv",
+    "Query Google OSV database by package name, ecosystem, and optional version.",
     {
-      query: z.string().describe("Keyword, e.g. 'wordpress', 'fortinet', 'next.js'"),
-      limit: z.number().min(1).max(20).default(10),
+      packageName: z.string().describe("Package name, e.g. 'next', 'express', 'lodash', 'requests'"),
+      ecosystem: z
+        .string()
+        .optional()
+        .describe("Optional ecosystem: npm, PyPI, Go, Maven, Packagist, RubyGems, crates.io"),
+      version: z.string().optional().describe("Optional specific version, e.g. '14.1.0'"),
     },
-    async ({ query, limit }) => {
-      const res = await fetch(
-        `https://github.com{encodeURIComponent(query)}&per_page=${limit}`,
-        { headers: { ...UA, Accept: "application/vnd.github+json" } }
-      );
+    async ({ packageName, ecosystem, version }) => {
+      const body: any = {
+        package: {
+          name: packageName,
+          ...(ecosystem ? { ecosystem } : {}),
+        },
+        ...(version ? { version } : {}),
+      };
+
+      const res = await fetch("https://osv.dev", {
+        method: "POST",
+        headers: { ...UA, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
 
       if (!res.ok) {
-        const nvdFallback = await fetch(
-          `https://nist.gov{encodeURIComponent(query)}&resultsPerPage=${limit}`,
-          { headers: UA }
-        );
-        const data: any = await nvdFallback.json();
-        const items = (data?.vulnerabilities || []).map((v: any) => ({
-          cve: v.cve.id,
-          published: v.cve.published,
-          description: v.cve.descriptions?.[0]?.value,
-        }));
-        return { content: [{ type: "text", text: JSON.stringify(items, null, 2) }] };
+        return { content: [{ type: "text", text: `OSV API error: HTTP ${res.status}` }], isError: true };
+      }
+
+      const data: any = await res.json();
+      const vulns = (data.vulns || []).slice(0, 15).map((v: any) => ({
+        id: v.id,
+        aliases: v.aliases,
+        summary: v.summary,
+        published: v.published,
+        references: (v.references || []).slice(0, 3).map((r: any) => r.url),
+      }));
+
+      return {
+        content: [{ type: "text", text: vulns.length ? JSON.stringify(vulns, null, 2) : "No OSV vulnerabilities found." }],
+      };
+    }
+  );
+
+  // 3. Search GitHub Security Advisories (GHSA)
+  server.tool(
+    "search_ghsa",
+    "Search GitHub Security Advisories by keyword, software, or CVE.",
+    {
+      query: z.string().describe("Search term, e.g. 'wordpress', 'graphql', 'oauth'"),
+      severity: z.enum(["low", "medium", "high", "critical"]).optional(),
+      limit: z.number().min(1).max(20).default(10),
+    },
+    async ({ query, severity, limit }) => {
+      const params = new URLSearchParams({ q: query, per_page: String(limit) });
+      if (severity) params.set("severity", severity);
+
+      const res = await fetch(`https://github.com{params.toString()}`, {
+        headers: { ...UA, Accept: "application/vnd.github+json" },
+      });
+
+      if (!res.ok) {
+        return { content: [{ type: "text", text: `GitHub Advisory API error: HTTP ${res.status}` }], isError: true };
       }
 
       const advisories: any[] = await res.json();
@@ -95,14 +143,12 @@ function createServer() {
     }
   );
 
-  // 3. Fetch raw Exploit-DB code directly from GitLab mirror via HTTP
+  // 4. Fetch raw Exploit-DB code from GitLab mirror
   server.tool(
     "get_exploitdb_raw",
-    "Fetch raw exploit code directly from Exploit-DB GitLab mirror using its file path (e.g. 'exploits/php/webapps/51234.py').",
+    "Fetch raw exploit code from Exploit-DB GitLab mirror (e.g. 'exploits/php/webapps/51234.py').",
     {
-      filePath: z
-        .string()
-        .describe("Exploit-DB relative path, e.g. 'exploits/linux/local/50000.c' or 'php/webapps/51234.py'"),
+      filePath: z.string().describe("Relative path in Exploit-DB repo, e.g. 'exploits/php/webapps/51234.py'"),
     },
     async ({ filePath }) => {
       const cleanPath = filePath.startsWith("exploits/") ? filePath : `exploits/${filePath.replace(/^\/+/, "")}`;
@@ -110,16 +156,11 @@ function createServer() {
       const res = await fetch(rawUrl, { headers: UA });
 
       if (!res.ok) {
-        return {
-          content: [{ type: "text", text: `Failed to fetch ${rawUrl} (HTTP ${res.status})` }],
-          isError: true,
-        };
+        return { content: [{ type: "text", text: `Failed to fetch ${rawUrl} (HTTP ${res.status})` }], isError: true };
       }
 
       const code = await res.text();
-      return {
-        content: [{ type: "text", text: `Source: ${rawUrl}\n\n\`\`\`\n${code}\n\`\`\`` }],
-      };
+      return { content: [{ type: "text", text: `Source: ${rawUrl}\n\n\`\`\`\n${code}\n\`\`\`` }] };
     }
   );
 
