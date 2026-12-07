@@ -1,0 +1,4 @@
+name = "mcp-bugbounty-http"
+main = "src/index.ts"
+compatibility_date = "2026-12-07"
+compatibility_flags = ["nodejs_compat"]
