@@ -279,6 +279,90 @@ function createServer() {
       return { content: [{ type: "text", text: JSON.stringify(items, null, 2) }] };
     }
   );
+  // 7. Search Public Exploits (Sploitus Aggregator: Exploit-DB, Metasploit, PacketStorm + GitHub PoC Repos)
+  server.tool(
+    "search_exploits",
+    "Search public exploits and PoCs across Exploit-DB, Metasploit, PacketStorm, and GitHub repositories.",
+    {
+      query: z.string().describe("CVE ID or software/keyword, e.g. 'CVE-2024-3094', 'wordpress', 'open-webui'"),
+      limit: z.number().min(1).max(15).default(8).describe("Max results per source"),
+    },
+    async ({ query, limit }) => {
+      const q = query.trim();
+
+      // Source 1: Sploitus Exploit Aggregator (Exploit-DB, Metasploit, PacketStorm)
+      const sploitusUrl = `${HTTPS}sploitus.com`;
+      const sploitusPromise = fetch(sploitusUrl, {
+        method: "POST",
+        headers: {
+          ...BROWSER_HEADERS,
+          "Content-Type": "application/json",
+          Origin: `${HTTPS}sploitus.com`,
+          Referer: `${HTTPS}sploitus.com`,
+        },
+        body: JSON.stringify({
+          type: "exploits",
+          sort: "default",
+          query: q,
+          title: false,
+          offset: 0,
+        }),
+      })
+        .then(async (r) => {
+          if (!r.ok) return { error: `HTTP ${r.status}`, exploits: [] };
+          const data: any = await r.json();
+          const items = (data.exploits || []).slice(0, limit).map((e: any) => ({
+            title: e.title,
+            score: e.score,
+            type: e.type,
+            published: e.published,
+            href: e.href,
+            sourcePreview: e.source ? String(e.source).slice(0, 400) : undefined,
+          }));
+          return { total: data.exploits_total ?? items.length, exploits: items };
+        })
+        .catch((err) => ({ error: String(err), exploits: [] }));
+
+      // Source 2: GitHub Public PoC & Exploit Repositories
+      const ghQuery = `${q} (exploit OR poc OR vulnerability)`;
+      const ghUrl = `${HTTPS}github.com{encodeURIComponent(ghQuery)}&sort=updated&per_page=${limit}`;
+      const ghPromise = fetch(ghUrl, {
+        headers: { ...UA, Accept: "application/vnd.github+json" },
+      })
+        .then(async (r) => {
+          if (!r.ok) return { error: `HTTP ${r.status}`, repos: [] };
+          const data: any = await r.json();
+          const repos = (data.items || []).map((repo: any) => ({
+            name: repo.full_name,
+            stars: repo.stargazers_count,
+            updated_at: repo.updated_at,
+            description: repo.description,
+            url: repo.html_url,
+          }));
+          return { total: data.total_count ?? repos.length, repos };
+        })
+        .catch((err) => ({ error: String(err), repos: [] }));
+
+      const [sploitus, githubPocs] = await Promise.all([sploitusPromise, ghPromise]);
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                query: q,
+                exploitDbAndMetasploit: sploitus,
+                githubPocRepos: githubPocs,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
 
   // 6. Exploit-DB Raw Code via GitLab Mirror
   server.tool(
