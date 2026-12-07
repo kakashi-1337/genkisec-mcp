@@ -216,7 +216,7 @@ function createServer() {
       const params = new URLSearchParams({ q: query, per_page: String(limit) });
       if (severity) params.set("severity", severity);
 
-      const ghsaUrl = ["https:/", "github.com", "advisories"].join("/") + "?" + params.toString();
+      const trickestUrl = `${HTTPS}raw.githubusercontent.com/trickest/cve/main/${year}/${id}.md`;
       const res = await fetch(ghsaUrl, {
         headers: { ...UA, Accept: "application/vnd.github+json" },
       });
