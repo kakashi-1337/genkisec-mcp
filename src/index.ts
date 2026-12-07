@@ -2,25 +2,32 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 
-const UA = { "User-Agent": "mcp-bugbounty-worker/1.0" };
+const UA = { "User-Agent": "genkisec-mcp-worker/1.0" };
+const BROWSER_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+};
 
 function createServer() {
   const server = new McpServer({
-    name: "mcp-bugbounty-http",
+    name: "genkisec-mcp",
     version: "1.0.0",
   });
 
-  // 1. Lookup CVE details + Trickest PoCs + CISA KEV status
+  // 1. NVD + CISA KEV + FIRST EPSS + Trickest CVE PoCs
   server.tool(
     "lookup_cve",
-    "Get CVE details from NVD, public PoCs (Exploit-DB/GitHub via Trickest), and check if actively exploited in CISA KEV.",
-    { cve: z.string().describe("CVE ID, e.g. CVE-2024-3094") },
+    "Get CVE details from NVD, EPSS exploit probability, CISA KEV status, and public PoCs from Trickest/Exploit-DB.",
+    { cve: z.string().describe("CVE ID, e.g. CVE-2026-76825") },
     async ({ cve }) => {
       const id = cve.trim().toUpperCase();
       const year = id.split("-")[1];
 
-      const [nvdRes, trickestRes, kevRes] = await Promise.all([
+      const [nvdRes, epssRes, trickestRes, kevRes] = await Promise.all([
         fetch(`https://nist.gov{encodeURIComponent(id)}`, { headers: UA }),
+        fetch(`https://first.org{encodeURIComponent(id)}`, { headers: UA }),
         year
           ? fetch(`https://githubusercontent.com{year}/${id}.md`, { headers: UA })
           : Promise.resolve(null),
@@ -33,7 +40,17 @@ function createServer() {
         const kevData: any = await kevRes.json();
         const hit = kevData?.vulnerabilities?.find((v: any) => v.cveID === id);
         if (hit) {
-          output += `🚨 **CISA KEV ALERT (Actively Exploited):** ${hit.vulnerabilityName} | Due: ${hit.dueDate} | Ransomware: ${hit.knownRansomwareCampaignUse}\n\n`;
+          output += `🚨 **CISA KEV (Actively Exploited):** ${hit.vulnerabilityName} | Due: ${hit.dueDate} | Ransomware: ${hit.knownRansomwareCampaignUse}\n\n`;
+        }
+      }
+
+      if (epssRes.ok) {
+        const epssData: any = await epssRes.json();
+        const item = epssData?.data?.[0];
+        if (item) {
+          const pct = (parseFloat(item.epss) * 100).toFixed(2);
+          const percentile = (parseFloat(item.percentile) * 100).toFixed(1);
+          output += `**EPSS Exploit Probability:** ${pct}% (Percentile: ${percentile}%)\n`;
         }
       }
 
@@ -61,24 +78,98 @@ function createServer() {
     }
   );
 
-  // 2. Query OSV.dev (Package & Version Vulnerability Lookup)
+  // 2. Snyk Public Vulnerability DB (2-Step: Search HTML -> Extract /vuln/SNYK-* -> Fetch Fix & Details)
+  server.tool(
+    "search_snyk_vuln",
+    "Search Snyk Vulnerability DB via web search URL, extract SNYK-* advisory links, and fetch exact fix versions & details.",
+    {
+      query: z.string().describe("CVE ID (e.g. 'CVE-2026-76825') or package name (e.g. 'open-webui')"),
+      fetchDetailsCount: z.number().min(1).max(5).default(2).describe("Number of top SNYK advisories to open"),
+    },
+    async ({ query, fetchDetailsCount }) => {
+      const searchUrl = `https://snyk.io{encodeURIComponent(query.trim())}`;
+      const searchRes = await fetch(searchUrl, { headers: BROWSER_HEADERS });
+
+      if (!searchRes.ok) {
+        return {
+          content: [{ type: "text", text: `Snyk search failed (HTTP ${searchRes.status}). URL: ${searchUrl}` }],
+          isError: true,
+        };
+      }
+
+      const html = await searchRes.text();
+      const matches = [...html.matchAll(/href=["'](\/vuln\/SNYK-[A-Z0-9-]+)["']/gi)].map((m) => m[1]);
+      const uniquePaths = [...new Set(matches)];
+
+      if (uniquePaths.length === 0) {
+        return {
+          content: [{ type: "text", text: `No SNYK advisories found for "${query}". Search URL: ${searchUrl}` }],
+        };
+      }
+
+      const fullLinks = uniquePaths.map((p) => `https://snyk.io${p}`);
+
+      const detailedResults = await Promise.all(
+        fullLinks.slice(0, fetchDetailsCount).map(async (vulnUrl) => {
+          const detailRes = await fetch(vulnUrl, { headers: BROWSER_HEADERS });
+          if (!detailRes.ok) return { url: vulnUrl, error: `HTTP ${detailRes.status}` };
+
+          const detailHtml = await detailRes.text();
+          const plainText = detailHtml
+            .replace(/<script[\s\S]*?<\/script>/gi, " ")
+            .replace(/<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+
+          const fixMatch = plainText.match(/How to fix\?\s*(.*?)(?:Overview|NVD Description|Details|References)/i);
+          const descMatch = plainText.match(
+            /(?:Overview|NVD Description)\s*(.*?)(?:References|PoC|Credits|Similar vulnerabilities)/i
+          );
+          const cwes = [...new Set([...plainText.matchAll(/CWE-\d+/g)].map((m) => m[0]))];
+
+          return {
+            url: vulnUrl,
+            howToFix: fixMatch ? fixMatch[1].trim().slice(0, 300) : "Check page for fix version",
+            cwes,
+            description: descMatch ? descMatch[1].trim().slice(0, 800) : plainText.slice(0, 800),
+          };
+        })
+      );
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(
+              {
+                query,
+                searchUrl,
+                totalMatchedAdvisories: fullLinks.length,
+                allSnykLinks: fullLinks.slice(0, 15),
+                topAdvisoryDetails: detailedResults,
+              },
+              null,
+              2
+            ),
+          },
+        ],
+      };
+    }
+  );
+
+  // 3. Google OSV.dev Package & Version Lookup
   server.tool(
     "query_osv",
     "Query Google OSV database by package name, ecosystem, and optional version.",
     {
-      packageName: z.string().describe("Package name, e.g. 'next', 'express', 'lodash', 'requests'"),
-      ecosystem: z
-        .string()
-        .optional()
-        .describe("Optional ecosystem: npm, PyPI, Go, Maven, Packagist, RubyGems, crates.io"),
-      version: z.string().optional().describe("Optional specific version, e.g. '14.1.0'"),
+      packageName: z.string().describe("Package name, e.g. 'open-webui', 'next', 'axios'"),
+      ecosystem: z.string().optional().describe("Optional: npm, PyPI, Go, Maven, Packagist, RubyGems, crates.io"),
+      version: z.string().optional().describe("Optional specific version"),
     },
     async ({ packageName, ecosystem, version }) => {
       const body: any = {
-        package: {
-          name: packageName,
-          ...(ecosystem ? { ecosystem } : {}),
-        },
+        package: { name: packageName, ...(ecosystem ? { ecosystem } : {}) },
         ...(version ? { version } : {}),
       };
 
@@ -107,7 +198,7 @@ function createServer() {
     }
   );
 
-  // 3. Search GitHub Security Advisories (GHSA)
+  // 4. GitHub Security Advisories (GHSA)
   server.tool(
     "search_ghsa",
     "Search GitHub Security Advisories by keyword, software, or CVE.",
@@ -143,7 +234,47 @@ function createServer() {
     }
   );
 
-  // 4. Fetch raw Exploit-DB code from GitLab mirror
+  // 5. ProjectDiscovery Nuclei Templates Search
+  server.tool(
+    "search_nuclei_templates",
+    "Search public Nuclei YAML detection templates by CVE ID or software keyword.",
+    {
+      query: z.string().describe("CVE ID or software keyword, e.g. 'CVE-2024-3094' or 'grafana'"),
+      fetchYaml: z.boolean().default(false).describe("Set true to fetch the raw YAML content of the top match"),
+    },
+    async ({ query, fetchYaml }) => {
+      const res = await fetch(
+        `https://github.com{encodeURIComponent(query)}+repo:projectdiscovery/nuclei-templates&per_page=10`,
+        { headers: { ...UA, Accept: "application/vnd.github+json" } }
+      );
+
+      if (!res.ok) {
+        return {
+          content: [{ type: "text", text: `GitHub Code Search rate-limited or failed (HTTP ${res.status})` }],
+          isError: true,
+        };
+      }
+
+      const data: any = await res.json();
+      const items = (data.items || []).map((i: any) => ({
+        name: i.name,
+        path: i.path,
+        raw_url: `https://githubusercontent.com{i.path}`,
+      }));
+
+      if (fetchYaml && items.length > 0) {
+        const yamlRes = await fetch(items[0].raw_url, { headers: UA });
+        const yamlText = yamlRes.ok ? await yamlRes.text() : "Failed to load raw YAML";
+        return {
+          content: [{ type: "text", text: `Top Match: ${items[0].path}\n\n\`\`\`yaml\n${yamlText}\n\`\`\`` }],
+        };
+      }
+
+      return { content: [{ type: "text", text: JSON.stringify(items, null, 2) }] };
+    }
+  );
+
+  // 6. Exploit-DB Raw Code via GitLab Mirror
   server.tool(
     "get_exploitdb_raw",
     "Fetch raw exploit code from Exploit-DB GitLab mirror (e.g. 'exploits/php/webapps/51234.py').",
@@ -182,7 +313,10 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === "/" || url.pathname === "/health") {
-      return Response.json({ status: "ok", endpoint: "/mcp", transport: "streamable-http" }, { headers: CORS });
+      return Response.json(
+        { status: "ok", server: "genkisec-mcp", endpoint: "/mcp", transport: "streamable-http" },
+        { headers: CORS }
+      );
     }
 
     if (url.pathname === "/mcp") {
