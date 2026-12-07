@@ -216,7 +216,7 @@ function createServer() {
       const params = new URLSearchParams({ q: query, per_page: String(limit) });
       if (severity) params.set("severity", severity);
 
-      const ghsaUrl = `${HTTPS}github.com{params.toString()}`;
+      const ghsaUrl = ["https:/", "github.com", "advisories"].join("/") + "?" + params.toString();
       const res = await fetch(ghsaUrl, {
         headers: { ...UA, Accept: "application/vnd.github+json" },
       });
@@ -249,7 +249,10 @@ function createServer() {
       fetchYaml: z.boolean().default(false).describe("Set true to fetch the raw YAML content of the top match"),
     },
     async ({ query, fetchYaml }) => {
-      const searchCodeUrl = `${HTTPS}github.com{encodeURIComponent(query)}+repo:projectdiscovery/nuclei-templates&per_page=10`;
+      const searchCodeUrl =
+        ["https:/", "github.com", "search", "code"].join("/") +
+        `?q=${encodeURIComponent(query)}+repo:projectdiscovery/nuclei-templates&per_page=10`;
+
       const res = await fetch(searchCodeUrl, {
         headers: { ...UA, Accept: "application/vnd.github+json" },
       });
@@ -265,7 +268,7 @@ function createServer() {
       const items = (data.items || []).map((i: any) => ({
         name: i.name,
         path: i.path,
-        raw_url: `${HTTPS}githubusercontent.com{i.path}`,
+        raw_url: ["https:/", "githubusercontent.com", "projectdiscovery", "nuclei-templates", "main", i.path].join("/"),
       }));
 
       if (fetchYaml && items.length > 0) {
@@ -279,6 +282,28 @@ function createServer() {
       return { content: [{ type: "text", text: JSON.stringify(items, null, 2) }] };
     }
   );
+
+  // 6. Exploit-DB Raw Code via GitLab Mirror
+  server.tool(
+    "get_exploitdb_raw",
+    "Fetch raw exploit code from Exploit-DB GitLab mirror (e.g. 'exploits/php/webapps/51234.py').",
+    {
+      filePath: z.string().describe("Relative path in Exploit-DB repo, e.g. 'exploits/php/webapps/51234.py'"),
+    },
+    async ({ filePath }) => {
+      const cleanPath = filePath.startsWith("exploits/") ? filePath : `exploits/${filePath.replace(/^\/+/, "")}`;
+      const rawUrl = ["https:/", "gitlab.com", "exploit-database", "exploitdb", "-", "raw", "main", cleanPath].join("/");
+      const res = await fetch(rawUrl, { headers: UA });
+
+      if (!res.ok) {
+        return { content: [{ type: "text", text: `Failed to fetch ${rawUrl} (HTTP ${res.status})` }], isError: true };
+      }
+
+      const code = await res.text();
+      return { content: [{ type: "text", text: `Source: ${rawUrl}\n\n\`\`\`\n${code}\n\`\`\`` }] };
+    }
+  );
+
   // 7. Search Public Exploits (Sploitus Aggregator + GitHub PoC Repositories)
   server.tool(
     "search_exploits",
@@ -290,9 +315,9 @@ function createServer() {
     async ({ query, limit }) => {
       const q = query.trim();
 
-      // Source 1: Sploitus Exploit Aggregator (safe URL construction)
-      const sploitusOrigin = `${HTTPS}sploitus.com`;
-      const sploitusApi = `${sploitusOrigin}/api/exploits`;
+      // Source 1: Sploitus Exploit Aggregator
+      const sploitusOrigin = ["https:/", "sploitus.com"].join("/");
+      const sploitusApi = ["https:/", "sploitus.com", "search"].join("/");
       const sploitusPromise = fetch(sploitusApi, {
         method: "POST",
         headers: {
@@ -324,14 +349,13 @@ function createServer() {
         })
         .catch((err) => ({ error: String(err), exploits: [] }));
 
-      // Source 2: GitHub Public PoC & Exploit Repositories (safe URL construction)
+      // Source 2: GitHub Public PoC & Exploit Repositories
       const ghQuery = `${q} (exploit OR poc OR vulnerability)`;
-      const ghApi = new URL("/search/repositories", `${HTTPS}github.com`);
-      ghApi.searchParams.set("q", ghQuery);
-      ghApi.searchParams.set("sort", "updated");
-      ghApi.searchParams.set("per_page", String(limit));
+      const ghUrl =
+        ["https:/", "github.com", "search", "repositories"].join("/") +
+        `?q=${encodeURIComponent(ghQuery)}&sort=updated&per_page=${limit}`;
 
-      const ghPromise = fetch(ghApi.toString(), {
+      const ghPromise = fetch(ghUrl, {
         headers: { ...UA, Accept: "application/vnd.github+json" },
       })
         .then(async (r) => {
@@ -369,65 +393,3 @@ function createServer() {
     }
   );
 
-  // 6. Exploit-DB Raw Code via GitLab Mirror
-  server.tool(
-    "get_exploitdb_raw",
-    "Fetch raw exploit code from Exploit-DB GitLab mirror (e.g. 'exploits/php/webapps/51234.py').",
-    {
-      filePath: z.string().describe("Relative path in Exploit-DB repo, e.g. 'exploits/php/webapps/51234.py'"),
-    },
-    async ({ filePath }) => {
-      const cleanPath = filePath.startsWith("exploits/") ? filePath : `exploits/${filePath.replace(/^\/+/, "")}`;
-      const rawUrl = `${HTTPS}gitlab.com{cleanPath}`;
-      const res = await fetch(rawUrl, { headers: UA });
-
-      if (!res.ok) {
-        return { content: [{ type: "text", text: `Failed to fetch ${rawUrl} (HTTP ${res.status})` }], isError: true };
-      }
-
-      const code = await res.text();
-      return { content: [{ type: "text", text: `Source: ${rawUrl}\n\n\`\`\`\n${code}\n\`\`\`` }] };
-    }
-  );
-
-  return server;
-}
-
-const CORS = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, mcp-session-id, mcp-protocol-version",
-};
-
-export default {
-  async fetch(request: Request): Promise<Response> {
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: CORS });
-    }
-
-    const url = new URL(request.url);
-
-    if (url.pathname === "/" || url.pathname === "/health") {
-      return Response.json(
-        { status: "ok", server: "genkisec-mcp", endpoint: "/mcp", transport: "streamable-http" },
-        { headers: CORS }
-      );
-    }
-
-    if (url.pathname === "/mcp") {
-      const server = createServer();
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        sessionIdGenerator: undefined,
-      });
-
-      await server.connect(transport);
-      const res = await transport.handleRequest(request);
-      const headers = new Headers(res.headers);
-      Object.entries(CORS).forEach(([k, v]) => headers.set(k, v));
-
-      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
-    }
-
-    return new Response("Not Found. Use /mcp", { status: 404, headers: CORS });
-  },
-};
